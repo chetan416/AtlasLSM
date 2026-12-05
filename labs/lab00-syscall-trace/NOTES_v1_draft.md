@@ -1,13 +1,13 @@
 
 # Lab 0: What really happens when Python writes a file
 
-> 🎯 **Goal:** What actually happens between any program's write() and the data being safe on disk, and what does each layer cost ?
+> **Goal:** What actually happens between any program's write() and the data being safe on disk, and what does each layer cost ?
 
-**🖥️ Setup:** currently working on macOS version: Golden Gate 27.2, Chip: M4, File System: APFS Group, Python version: 3.12.1
+**Setup:** currently working on macOS version: Golden Gate 27.2, Chip: M4, File System: APFS Group, Python version: 3.12.1
 
-**🧪 Method:** When any 'Program' started execution, initially the 'process' will be created in OS for the Instrcutions there in program, for every process created for program it will generates unique 'PID'. we are about know that PID of this Program first and then we will pause it for a while by passing Enter we will continue the execution in between we will trace the process with its generated PID
+**Method:** When any 'Program' started execution, initially the 'process' will be created in OS for the Instrcutions there in program, for every process created for program it will generates unique 'PID'. we are about know that PID of this Program first and then we will pause it for a while by passing Enter we will continue the execution in between we will trace the process with its generated PID
 
-> 💡 A syscall happens ony when data moves from python buffer into the kernel.
+> A syscall happens ony when data moves from python buffer into the kernel.
 
 First, let's find out how big the buffer can be.\
 `python3 -c "import io; print(io.DEFAULT_BUFFER_SIZE)"`
@@ -27,7 +27,7 @@ For **Experiment B** i predicted write calls will be 100 because for every recor
 
 For **Experiment C** i predicted 100 write calls and 100 flush calls and 100 disk writes.
 
-## 📊 The Three experiments side by side
+## The Three experiments side by side
 
 <table><tr><th></th><th>A (no flush)</th><th>B (flush)</th><th>C (flush + fsync)</th></tr>
 <tr><td>write syscalls</td><td>2</td><td>100</td><td>100</td></tr>
@@ -36,7 +36,7 @@ For **Experiment C** i predicted 100 write calls and 100 flush calls and 100 dis
 <tr><td>Time for the loop (approx.)</td><td>0.07 ms</td><td>0.6 ms</td><td>4.5 ms</td></tr>
 <tr><td>Survives a power cut?</td><td>No</td><td>No</td><td>Yes, after each record</td></tr></table>
 
-## 🔍 What C shows that A and B didn't
+## What C shows that A and B didn't
 
 1. In A and B, disk write was `WrData[A]`: asynchronous, done whenever the kernel decided. In C it's `WrData[S]`: synchronous, so our program waited until disk confirmed. Each record follows the same pattern: write, then the disk write, then fsync returns. That's what being safe on disk costs.
 
@@ -48,9 +48,9 @@ For **Experiment C** i predicted 100 write calls and 100 flush calls and 100 dis
 
 3. **Safety comes at a cost.** C was about 7 times slower than B and about 60 times slower than A. On a Mac, plain fsync also doesn't force the drive to empty its own cache. `F_FULLFSYNC` does, and it's even slower. You can try that as a bonus experiment later.
 
-## 🧭 Why this matters for Atlas
+## Why this matters for Atlas
 A database has to choose between:
 
-- ⚡ Being fast (A and B): if the power goes out, the last records are lost.
-- 🛡️ Being safe (C): every record costs a full disk round trip.
+- Being fast (A and B): if the power goes out, the last records are lost.
+- Being safe (C): every record costs a full disk round trip.
 > Real databases use a middle ground called **group commit**. They collect many records and call fsync once for all of them. If C had used 1 fsync per 100 records, it would have had A's speed and still been safe at the end. Your WAL in Atlas will be built on this idea.
