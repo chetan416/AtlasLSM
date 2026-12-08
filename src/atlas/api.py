@@ -50,3 +50,6 @@ class KVStore(ABC):
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
+
+class CorruptionError(Exception):
+    """On-disk data failed validation"""

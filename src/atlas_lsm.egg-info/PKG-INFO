@@ -1,0 +1,6 @@
+Metadata-Version: 2.4
+Name: atlas-lsm
+Version: 0.0.1
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+Requires-Dist: hypothesis>=6; extra == "dev"
