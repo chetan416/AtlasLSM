@@ -29,7 +29,7 @@ never renumbered.
       <td>D2</td>
       <td>Failure model: process kill only, or power loss as well</td>
       <td>Phase 0</td>
-      <td>Proposed, in review</td>
+      <td>Closed</td>
       <td><a href="../adr/0005-failure-model.md">0005</a></td>
     </tr>
     <tr>
