@@ -16,6 +16,12 @@ implementation plan ends with a tag (v0.1 … v1.0).
 - ADR 0004 (language and platform, D1), ADR 0005 (failure model, D2, proposed) and
   the decision register in `docs/decisions/`.
 
+### Changed
+- All file I/O goes through `atlas.storage` (`OsStorage`, and `SimStorage` for tests,
+  which simulates power loss and injects faults). `fileio.py` is removed.
+
 ### Fixed
+- Creating a WAL file now syncs the directory; before, power loss could drop the
+  whole file, including synced records.
 - `.gitignore` had two patterns merged on one line, so build output
   (`*.egg-info/`) was committed. It is now ignored and untracked.

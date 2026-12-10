@@ -7,10 +7,12 @@ Usage: python -m atlas.testing.crash_worker <wal_path> <start_seqno> <mode>
 """
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Callable
 
 from atlas.codec import Kind, WalEntry, encode_entry, frame
+from atlas.storage import OsStorage
 from atlas.wal import WalWriter
 
 
@@ -24,6 +26,7 @@ def expected_entry(seqno: int) -> WalEntry:
 
 def _make_writer(path: str, mode: str) -> Callable[[WalEntry], None]:
     if mode == "buffered":
+        # Deliberately bypasses Storage: this is the bug the harness must catch.
         f = open(path, "ab")  # noqa: SIM115 - intentionally never flushed
 
         def buffered_append(entry: WalEntry) -> None:
@@ -32,7 +35,8 @@ def _make_writer(path: str, mode: str) -> Callable[[WalEntry], None]:
         return buffered_append
     if mode not in ("sync", "nosync"):
         raise SystemExit(f"unknown mode: {mode}")
-    writer = WalWriter(path, sync_every_write=(mode == "sync"))
+    directory, name = os.path.split(os.path.abspath(path))
+    writer = WalWriter(OsStorage(directory), name, sync_every_write=(mode == "sync"))
     return writer.append
 
 

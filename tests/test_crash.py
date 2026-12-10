@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from atlas.storage import OsStorage
 from atlas.testing.crash_worker import expected_entry
 from atlas.wal import TailStatus, WalReadResult, read_wal, truncate_wal
 
@@ -61,7 +62,7 @@ def run_and_kill(wal_path: Path, start: int, mode: str, rng: random.Random) -> l
 
 
 def verify_log(path: Path, last_ack: int) -> WalReadResult:
-    result = read_wal(path)
+    result = read_wal(OsStorage(path.parent), path.name)
     assert result.status is not TailStatus.CORRUPT, "a process kill must never cause corruption"
     for i, entry in enumerate(result.entries, start=1):
         assert entry == expected_entry(i), f"entry {i} has wrong contents"
@@ -94,9 +95,9 @@ def test_repeated_crash_and_recover_cycles(tmp_path):
         acks = run_and_kill(path, next_seqno, "nosync", rng)
         last_ack = acks[-1] if acks else next_seqno - 1
         result = verify_log(path, last_ack)
-        truncate_wal(path, result.valid_bytes)  # the recovery rule from ADR 0002
+        truncate_wal(OsStorage(path.parent), path.name, result.valid_bytes)  # the recovery rule from ADR 0002
         next_seqno = len(result.entries) + 1
-    final = read_wal(path)
+    final = read_wal(OsStorage(path.parent), path.name)
     assert final.status is TailStatus.CLEAN
     assert len(final.entries) == next_seqno - 1
 
