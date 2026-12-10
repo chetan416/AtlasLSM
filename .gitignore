@@ -1,5 +1,9 @@
 *.pyc
-.venv/
-*.bin
-.DS_Store*.egg-info/
 __pycache__/
+*.egg-info/
+.venv/
+.pytest_cache/
+.hypothesis/
+*.bin
+.DS_Store
+.vscode/

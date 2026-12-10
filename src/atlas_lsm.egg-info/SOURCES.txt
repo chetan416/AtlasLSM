@@ -1,8 +1,0 @@
-README.md
-pyproject.toml
-src/atlas/api.py
-src/atlas_lsm.egg-info/PKG-INFO
-src/atlas_lsm.egg-info/SOURCES.txt
-src/atlas_lsm.egg-info/dependency_links.txt
-src/atlas_lsm.egg-info/requires.txt
-src/atlas_lsm.egg-info/top_level.txt
