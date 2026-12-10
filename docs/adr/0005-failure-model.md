@@ -1,6 +1,6 @@
 # ADR 0005: Failure model
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-10
 - **Deciders:** Project owner
 - **Closes:** D2
@@ -145,15 +145,31 @@ can cite exactly what it depends on.
 - **Process crash only.** Simpler, and fully provable with the existing harness. Rejected
   because a storage engine whose default promise does not survive power loss is not
   credible, and the simulation is affordable once `storage` exists.
-- **Real power-loss testing** (pulling the plug on a machine, or hard-resetting a VM
-  with a cache-less virtual disk). Rejected as the main method: slow, hard to automate
-  in CI, and dependent on the hardware. Worth doing once as a demonstration.
+- **Real power-loss testing as the main method** (pulling the plug on a machine, or
+  hard-resetting a VM). Rejected as the main method: slow, hard to automate in CI, and
+  each trial finds a bug only by chance. Kept as an extra layer; see "Testing on real
+  kernels and hardware".
 - **Retrying a failed `fsync`.** Rejected; see F4.
 
-## Open questions for review
+## Testing on real kernels and hardware (planned)
 
-1. When the corrupted file is the **WAL**, the only copy of some acknowledged data,
-   should this ADR already require refusing to open (keeping the files untouched for a
-   person to inspect), or is that left entirely to D7?
-2. Is the simulated-power-loss approach in the evidence table acceptable as proof of F2,
-   given that it proves "correct under A1&ndash;A5", not "correct on this hardware"?
+The simulation proves correctness under A1&ndash;A5. These extra layers check the
+assumptions against real systems. They are planned, not required by any phase's
+Definition of Done:
+
+1. **Real kernel and filesystem, recorded writes.** On Linux, run the workload on ext4
+   over `dm-log-writes` (or LazyFS), then replay the recorded writes up to each flush
+   point and check that recovery passes the F1/F2 checks. Tests the real kernel and
+   filesystem, not the drive. Target: once segments and the manifest exist (Phase 4 or
+   later). Needs Linux with root; whether it can run in CI is to be checked.
+2. **Physical power cut, as a demonstration.** A battery-less Linux machine with an SSD
+   runs the workload and sends each ack over the network to another machine. A
+   controllable plug cuts power at random. After reboot, check every remote ack against
+   the recovered store. Tests the whole stack including the drive. Target: the Phase 9
+   demo.
+
+## Review outcome
+
+1. *Corrupted WAL that holds the only copy of acknowledged data:* left to D7 (Phase 3).
+2. *Is simulated power loss acceptable as proof of F2?* Yes, accepted on 2026-12-10, with
+   the real-system layers above as planned follow-ups.

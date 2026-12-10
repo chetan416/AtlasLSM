@@ -13,7 +13,7 @@ implementation plan ends with a tag (v0.1 … v1.0).
 - `SIGKILL` crash harness with an ack protocol and a harness self-test (ADR 0003).
 - GitHub Actions CI on every PR and a nightly 500-trial crash soak.
 - LICENSE, CHANGELOG and `docs/vocabulary.md`.
-- ADR 0004 (language and platform, D1), ADR 0005 (failure model, D2, proposed) and
+- ADR 0004 (language and platform, D1), ADR 0005 (failure model, D2) and
   the decision register in `docs/decisions/`.
 
 ### Fixed
