@@ -6,6 +6,16 @@ implementation plan ends with a tag (v0.1 … v1.0).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-24
+
+### Added
+- `WriteBatch` and `AtlasDB.write(batch)`: group commit. A batch goes to the WAL in
+  one append with one sync. Durable together once `write()` returns. Not atomic: a crash
+  during `write()` may keep a prefix of the batch.
+- Benchmark rows for syncing in batches of 10 and 100: about 9× and 43× the throughput
+  of syncing every write.
+- README badges.
+
 ## [1.0.0] - 2026-12-24
 
 ### Added

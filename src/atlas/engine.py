@@ -38,7 +38,7 @@ _FILE_RE = re.compile(r"^(\d{6,})\.(wal|seg)$")
 
 # Every counter stats() reports, present even before it first changes.
 _COUNTERS = (
-    "user_bytes", "gets", "flushes", "bytes_flushed", "compactions", "compaction_bytes_read",
+    "user_bytes", "gets", "batches", "flushes", "bytes_flushed", "compactions", "compaction_bytes_read",
     "compaction_bytes_written", "files_deleted", "files_consulted", "bloom_checks",
     "bloom_negatives", "bloom_false_positives", "blocks_read", "bytes_read",
 )
@@ -74,6 +74,29 @@ class Version:
 def merge_entries(sources: list[Iterator[WalEntry]]) -> Iterator[WalEntry]:
     """K-way merge in (key asc, seqno desc) order."""
     return heapq.merge(*sources, key=lambda e: (e.key, -e.seqno))
+
+
+class WriteBatch:
+    """Puts and deletes applied together by `AtlasDB.write()`, with a single WAL sync.
+
+    Durable together, not atomic: once `write()` returns, every op is acknowledged. If the
+    process or machine crashes *during* `write()`, a prefix of the batch (possibly empty)
+    may survive. Ops are validated when added, so a bad key never reaches the store.
+    """
+
+    def __init__(self) -> None:
+        self._ops: list[tuple[Kind, bytes, bytes]] = []
+
+    def put(self, key: bytes, value: bytes) -> WriteBatch:
+        self._ops.append((Kind.PUT, validate_key(key), validate_value(value)))
+        return self
+
+    def delete(self, key: bytes) -> WriteBatch:
+        self._ops.append((Kind.DELETE, validate_key(key), b""))
+        return self
+
+    def __len__(self) -> int:
+        return len(self._ops)
 
 
 class Snapshot:
@@ -267,6 +290,26 @@ class AtlasDB(KVStore):
         self._memtable.add(entry)
         self._last_seqno = entry.seqno
         self.metrics["user_bytes"] += len(key) + len(value)
+
+    def write(self, batch: WriteBatch) -> None:
+        """Apply every op in `batch` in order, with one WAL append and one sync."""
+        self._check_writable()
+        if not len(batch):
+            return
+        if self._memtable.approximate_bytes >= self.options.memtable_bytes:
+            self.flush()
+        first = self._last_seqno + 1
+        entries = [WalEntry(first + i, kind, k, v) for i, (kind, k, v) in enumerate(batch._ops)]
+        try:
+            self._wal.append_many(entries)
+        except BaseException as exc:
+            self._fail(exc)
+            raise
+        for entry in entries:
+            self._memtable.add(entry)
+            self.metrics["user_bytes"] += len(entry.key) + len(entry.value)
+        self._last_seqno = entries[-1].seqno
+        self.metrics["batches"] += 1
 
     def flush(self) -> None:
         """Write the memtable to a new L0 segment and start a fresh WAL."""
@@ -527,4 +570,4 @@ class AtlasDB(KVStore):
         }
 
 
-__all__ = ["AtlasDB", "DBFailedError", "Snapshot", "State", "Version"]
+__all__ = ["AtlasDB", "DBFailedError", "Snapshot", "State", "Version", "WriteBatch"]

@@ -53,6 +53,20 @@ class WalWriter:
             self._failed = True
             raise
 
+    def append_many(self, entries: list[WalEntry]) -> None:
+        """Append several entries with one write and (per policy) one sync: group commit."""
+        self._check_usable()
+        data = b"".join(frame(encode_entry(e)) for e in entries)  # encode before any I/O
+        if not data:
+            return
+        try:
+            self._file.append(data)
+            if self._sync_every_write:
+                self._file.sync()
+        except BaseException:
+            self._failed = True
+            raise
+
     def sync(self) -> None:
         self._check_usable()
         try:
