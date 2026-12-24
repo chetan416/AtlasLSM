@@ -122,7 +122,7 @@ def test_corrupt_segment_is_detected_not_returned():
         for i in range(50):
             db.put(b"k%03d" % i, b"value-%03d" % i)
         db.flush()
-        seg = db._version.levels[0][0].name
+        seg = db._version.files()[0].name
     data = bytearray(storage.read(seg))
     data[20] ^= 0x01  # inside the first data block
     storage.truncate(seg, 0)
@@ -244,7 +244,7 @@ def test_on_disk_files_are_named_and_listed(tmp_path):
         for i in range(200):
             db.put(b"k%03d" % i, b"v" * 10)
         db.flush()
-        name = segment_name(db._version.levels[0][0].number)
+        name = segment_name(db._version.files()[0].number)
     assert name in OsStorage(tmp_path).list()
 
 

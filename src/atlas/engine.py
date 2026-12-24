@@ -23,7 +23,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
 
-from atlas import manifest
+from atlas import compaction, manifest
 from atlas.api import CorruptionError, KVStore, StoreClosedError, validate_key, validate_value
 from atlas.codec import Kind, WalEntry
 from atlas.memtable import Memtable
@@ -74,6 +74,7 @@ class AtlasDB(KVStore):
         self.metrics: Counter[str] = Counter()
         self._state = State.CLOSED
         self._failure: BaseException | None = None
+        self._compact_pointers: dict[int, bytes] = {}
         self._storage.lock()
         try:
             self._recover()
@@ -158,22 +159,28 @@ class AtlasDB(KVStore):
         )
         self._version, self._log_number = version, log_number
 
-    def _write_segment(self, entries: Iterator[WalEntry]) -> SegmentReader:
-        number = self._alloc_file()
-        writer = SegmentWriter(
-            self._storage, number,
+    def _new_writer(self) -> SegmentWriter:
+        return SegmentWriter(
+            self._storage, self._alloc_file(),
             block_bytes=self.options.block_bytes,
             bloom_bits_per_key=self.options.bloom_bits_per_key,
         )
+
+    def _finish_writer(self, writer: SegmentWriter) -> SegmentReader:
+        meta = writer.finish()
+        return SegmentReader(self._storage, meta.number, self.metrics)
+
+    def _write_segment(self, entries: Iterator[WalEntry]) -> SegmentReader:
+        writer = self._new_writer()
         try:
             for entry in entries:
                 writer.add(entry)
-            meta = writer.finish()
+            reader = self._finish_writer(writer)
         except BaseException:
             writer.abandon()
             raise
-        self.metrics["bytes_flushed"] += meta.size
-        return SegmentReader(self._storage, number, self.metrics)
+        self.metrics["bytes_flushed"] += reader.size
+        return reader
 
     def _check_open(self) -> None:
         if self._state is State.CLOSED:
@@ -239,8 +246,82 @@ class AtlasDB(KVStore):
         self._storage.remove(wal_name(old_log))
         self.metrics["flushes"] += 1
 
+    def _snapshot_seqnos(self) -> list[int]:
+        """Seqnos of live snapshots, ascending. Compaction keeps what they can see."""
+        return []
+
     def _maybe_compact(self) -> None:
-        """Hook for compaction (see atlas.compaction)."""
+        if not self.options.compaction:
+            return
+        while (c := compaction.pick(self._version.levels, self.options, self._compact_pointers)) is not None:
+            self._run_compaction(c)
+
+    def compact(self) -> None:
+        """Run every compaction that is due now."""
+        self._check_writable()
+        try:
+            self._maybe_compact()
+        except BaseException as exc:
+            self._fail(exc)
+            raise
+
+    def compact_all(self) -> None:
+        """Merge every level into the next, down to the last one, dropping all dead data.
+
+        Leveled compaction only rewrites a level when it overflows, so tombstones can
+        sit above old values for a long time. This reclaims that space on demand.
+        """
+        self._check_writable()
+        try:
+            if len(self._memtable):
+                self._flush()
+            for n in range(len(self._version.levels) - 1):
+                level = self._version.levels[n]
+                if level:
+                    lo, hi = compaction.key_range(level)
+                    below = compaction.overlapping(self._version.levels[n + 1], lo, hi)
+                    self._run_compaction(compaction.Compaction(n, tuple(level), below))
+        except BaseException as exc:
+            self._fail(exc)
+            raise
+
+    def _run_compaction(self, c: compaction.Compaction) -> None:
+        levels = self._version.levels
+        outputs: list[SegmentReader] = []
+        writer: SegmentWriter | None = None
+        try:
+            for kept in compaction.merged_output(c, levels, self._snapshot_seqnos(), merge_entries):
+                if writer is None:
+                    writer = self._new_writer()
+                for entry in kept:
+                    writer.add(entry)
+                # Split only between keys: one key's versions never span two files.
+                if writer.bytes_written >= self.options.target_file_bytes:
+                    outputs.append(self._finish_writer(writer))
+                    writer = None
+            if writer is not None:
+                outputs.append(self._finish_writer(writer))
+                writer = None
+        except BaseException:
+            if writer is not None:
+                writer.abandon()
+            raise
+        gone = {f.number for f in c.all_inputs()}
+        new_levels = list(levels)
+        new_levels[c.level] = tuple(f for f in levels[c.level] if f.number not in gone)
+        new_levels[c.output_level] = tuple(
+            sorted(
+                [f for f in levels[c.output_level] if f.number not in gone] + outputs,
+                key=lambda f: f.meta.smallest,
+            )
+        )
+        self._publish(Version(tuple(new_levels)), self._log_number)  # commit point
+        self._compact_pointers[c.level] = compaction.key_range(c.inputs)[1]
+        for f in c.all_inputs():
+            self._storage.remove(f.name)  # open iterators keep reading (unlink semantics)
+        self.metrics["compactions"] += 1
+        self.metrics["compaction_bytes_read"] += sum(f.size for f in c.all_inputs())
+        self.metrics["compaction_bytes_written"] += sum(f.size for f in outputs)
 
     # ------------------------------------------------------------------ reads
 
@@ -324,6 +405,37 @@ class AtlasDB(KVStore):
     @property
     def last_seqno(self) -> int:
         return self._last_seqno
+
+    def space_amplification(self) -> float:
+        """Bytes in live segments / bytes of live user data. Reads the whole store."""
+        live = sum(len(k) + len(v) for k, v in self.scan())
+        on_disk = sum(r.size for r in self._version.files())
+        return on_disk / live if live else 0.0
+
+    def check_invariants(self) -> None:
+        """Raise AssertionError if the live set breaks an LSM ordering invariant."""
+        levels = self._version.levels
+        l0_seqnos = [(f.meta.min_seqno, f.meta.max_seqno) for f in levels[0]]
+        for older, newer in zip(l0_seqnos, l0_seqnos[1:]):
+            assert older[1] < newer[0], "L0 files out of seqno order"
+        for n, level in enumerate(levels[1:], start=1):
+            for a, b in zip(level, level[1:]):
+                assert a.meta.largest < b.meta.smallest, f"L{n} files overlap or are unsorted"
+        # A key's versions in a shallower level are newer than in any deeper level.
+        for n in range(len(levels) - 1):
+            for f in levels[n]:
+                for g in (g for lv in levels[n + 1 :] for g in lv):
+                    if f.meta.overlaps(g.meta.smallest, g.meta.largest):
+                        newer = {e.key: e.seqno for e in f.entries()}
+                        for e in g.entries():
+                            if e.key in newer:
+                                assert e.seqno < newer[e.key], f"{g.name} has a newer {e.key!r} than {f.name}"
+        for f in self._version.files():
+            prev = None
+            for e in f.entries():
+                assert prev is None or (prev.key, -prev.seqno) < (e.key, -e.seqno), f"{f.name} unsorted"
+                prev = e
+            assert prev is not None and prev.key == f.meta.largest, f"{f.name} meta wrong"
 
     def stats(self) -> dict:
         levels = self._version.levels
