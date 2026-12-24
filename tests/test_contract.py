@@ -1,11 +1,35 @@
 import pytest
 from hypothesis import given, strategies as st
 
-from atlas.api import MAX_KEY_SIZE, StoreClosedError
-from atlas.reference import ReferenceStore
+import atexit
+import shutil
+import tempfile
 
-# Every future implementation gets appended here and must pass everything.
-FACTORIES = [ReferenceStore]
+from atlas.api import MAX_KEY_SIZE, StoreClosedError
+from atlas.engine import AtlasDB
+from atlas.options import Options
+from atlas.reference import ReferenceStore
+from atlas.storage import SimStorage
+
+_TMP = tempfile.mkdtemp(prefix="atlas-contract-")
+atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
+
+
+def atlas_on_disk():
+    return AtlasDB(tempfile.mkdtemp(dir=_TMP))
+
+
+def atlas_tiny_memtable():
+    """Flushes every few writes, so reads constantly merge memtable and segments."""
+    return AtlasDB(SimStorage(), Options(memtable_bytes=200, block_bytes=64))
+
+
+def atlas_no_bloom():
+    return AtlasDB(SimStorage(), Options(memtable_bytes=200, bloom_bits_per_key=0))
+
+
+# Every implementation is listed here and must pass everything.
+FACTORIES = [ReferenceStore, atlas_on_disk, atlas_tiny_memtable, atlas_no_bloom]
 impls = pytest.mark.parametrize("factory", FACTORIES, ids=lambda f: f.__name__)
 
 @impls

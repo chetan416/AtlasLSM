@@ -39,7 +39,38 @@ class AppendFile(ABC):
     def close(self) -> None: ...
 
 
+class ReadFile(ABC):
+    """A file opened for random-access reads.
+
+    The handle keeps working after the file is removed (POSIX unlink semantics), which
+    is how open iterators survive compaction deleting the files they are reading.
+    """
+
+    @abstractmethod
+    def read_at(self, offset: int, length: int) -> bytes: ...
+
+    @abstractmethod
+    def size(self) -> int: ...
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+
+class StorageLockedError(RuntimeError):
+    """Another process holds the database directory's lock."""
+
+
 class Storage(ABC):
+    @abstractmethod
+    def open_read(self, name: str) -> ReadFile: ...
+
+    @abstractmethod
+    def lock(self) -> None:
+        """Take an exclusive lock on the directory, or raise StorageLockedError."""
+
+    @abstractmethod
+    def unlock(self) -> None: ...
+
     @abstractmethod
     def open_append(self, name: str) -> AppendFile:
         """Open `name` for appending, creating it if missing.
@@ -115,9 +146,49 @@ class _OsAppendFile(AppendFile):
             os.close(self._fd)
 
 
+class _OsReadFile(ReadFile):
+    def __init__(self, path: str) -> None:
+        self._fd = os.open(path, os.O_RDONLY)
+        self._size = os.fstat(self._fd).st_size
+        self._closed = False
+
+    def read_at(self, offset: int, length: int) -> bytes:
+        return os.pread(self._fd, length, offset)
+
+    def size(self) -> int:
+        return self._size
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            os.close(self._fd)
+
+
 class OsStorage(Storage):
-    def __init__(self, root: str | os.PathLike[str]) -> None:
+    LOCK_NAME = "LOCK"
+
+    def __init__(self, root: str | os.PathLike[str], *, create: bool = False) -> None:
         self.root = os.fspath(root)
+        if create:
+            os.makedirs(self.root, exist_ok=True)
+        self._lock_fd: int | None = None
+
+    def open_read(self, name: str) -> ReadFile:
+        return _OsReadFile(self._path(name))
+
+    def lock(self) -> None:
+        fd = os.open(self._path(self.LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise StorageLockedError(f"{self.root} is in use by another process") from None
+        self._lock_fd = fd
+
+    def unlock(self) -> None:
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)  # closing the fd releases the flock
+            self._lock_fd = None
 
     def _path(self, name: str) -> str:
         return os.path.join(self.root, _check_name(name))
@@ -153,7 +224,9 @@ class OsStorage(Storage):
         return os.path.isfile(self._path(name))
 
     def list(self) -> list[str]:
-        return sorted(e.name for e in os.scandir(self.root) if e.is_file())
+        return sorted(
+            e.name for e in os.scandir(self.root) if e.is_file() and e.name != self.LOCK_NAME
+        )
 
     def sync_dir(self) -> None:
         fd = os.open(self.root, os.O_RDONLY)
@@ -216,6 +289,26 @@ class _SimAppendFile(AppendFile):
         self._storage._check_alive()
 
 
+class _SimReadFile(ReadFile):
+    def __init__(self, storage: SimStorage, inode: _Inode) -> None:
+        self._storage = storage
+        self._inode = inode  # kept even if the name is removed, like an open fd
+
+    def read_at(self, offset: int, length: int) -> bytes:
+        self._storage._check_alive()
+        self._storage.calls["read_at"] += 1
+        return bytes(self._inode.data[offset : offset + length])
+
+    def size(self) -> int:
+        return len(self._inode.data)
+
+    def close(self) -> None:
+        pass
+
+
+MUTATING_OPS = frozenset({"append", "sync", "sync_dir", "truncate", "rename", "remove", "open_append"})
+
+
 class SimStorage(Storage):
     """In-memory storage that models what survives power loss.
 
@@ -223,8 +316,10 @@ class SimStorage(Storage):
       (possibly torn mid-record) of what was appended after the last sync. Appends are
       the only unsynced data change; truncate() is durable, as on real storage.
     - Directory: creates, renames and removes survive only after sync_dir(). A crash
-      keeps a random prefix of the directory changes made since the last sync_dir().
+      keeps a random subset of the directory changes made since the last sync_dir().
     - Faults: `fail("sync", nth=3)` makes the 3rd sync from now raise OSError.
+    - `fail_any(nth)` fails the nth mutating call of any kind: walking nth over every
+      call of a workload crashes it at every step.
     - `calls` counts every operation, so tests can check when syncs happen.
     """
 
@@ -234,17 +329,31 @@ class SimStorage(Storage):
         self._dir_log: list[tuple[str, str, str | None, _Inode | None]] = []
         self._faults: list[_Fault] = []
         self._crashed = False
+        self._locked = False
+        self._fail_any_at: int | None = None
         self.calls: Counter[str] = Counter()
 
     # -- fault injection
 
     def fail(self, op: str, nth: int = 1, *, keep: int | None = None) -> None:
-        if op not in {"append", "sync", "sync_dir", "truncate", "rename", "remove", "open_append"}:
+        if op not in MUTATING_OPS:
             raise ValueError(f"unknown op: {op}")
         self._faults.append(_Fault(op, self.calls[op] + nth, keep))
 
+    def fail_any(self, nth: int) -> None:
+        """Fail the nth mutating call from now, whatever its kind."""
+        self._fail_any_at = self.calls["mutating"] + nth
+
+    def clear_faults(self) -> None:
+        self._faults.clear()
+        self._fail_any_at = None
+
     def _hit(self, op: str) -> _Fault | None:
         self.calls[op] += 1
+        self.calls["mutating"] += 1
+        if self.calls["mutating"] == self._fail_any_at:
+            self._fail_any_at = None
+            return _Fault(op, 0, None)
         for fault in self._faults:
             if fault.op == op and fault.nth == self.calls[op]:
                 self._faults.remove(fault)
@@ -262,6 +371,19 @@ class SimStorage(Storage):
             raise FileNotFoundError(errno.ENOENT, "no such file", name) from None
 
     # -- Storage interface
+
+    def open_read(self, name: str) -> ReadFile:
+        self._check_alive()
+        return _SimReadFile(self, self._inode(name))
+
+    def lock(self) -> None:
+        self._check_alive()
+        if self._locked:
+            raise StorageLockedError("SimStorage is already locked")
+        self._locked = True
+
+    def unlock(self) -> None:
+        self._locked = False
 
     def open_append(self, name: str) -> AppendFile:
         self._check_alive()
@@ -332,13 +454,19 @@ class SimStorage(Storage):
         self._check_alive()
         self._crashed = True
 
+        # A2: unsynced directory changes survive in any combination, not just as a
+        # prefix. Each one independently survives or not; replay keeps their order
+        # and skips changes whose source no longer exists.
         directory = dict(self._durable_dir)
-        for op, name, dst, inode in self._dir_log[: rng.randint(0, len(self._dir_log))]:
+        for op, name, dst, inode in self._dir_log:
+            if rng.random() < 0.5:
+                continue
             if op == "create":
-                directory[name] = inode
+                directory.setdefault(name, inode)
             elif op == "rename":
-                directory[dst] = directory.pop(name)
-            else:
+                if directory.get(name) is inode:
+                    directory[dst] = directory.pop(name)
+            elif name in directory:
                 del directory[name]
 
         after = SimStorage()

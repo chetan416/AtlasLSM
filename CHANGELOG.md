@@ -7,6 +7,14 @@ implementation plan ends with a tag (v0.1 … v1.0).
 ## [Unreleased]
 
 ### Added
+- `AtlasDB`, the storage engine: memtable, WAL, flush to immutable segments, manifest,
+  and recovery on open. It passes the shared contract tests.
+- Segment format with data blocks, a sparse index, a Bloom filter per segment, a meta
+  block and a checksummed footer.
+- WAL format version header (`ATLW`, version 1).
+- `Options` for durability, memtable, segment and compaction settings.
+- Engine tests: 10k-op oracle runs with reopens, a simulated crash at every storage call,
+  crash during recovery, power loss without sync, and a SIGKILL harness for the engine.
 - `KVStore` contract, in-memory reference oracle and contract tests (ADR 0001).
 - WAL record format with CRC-32 framing, `WalWriter` with fault poisoning, and
   `read_wal` / `truncate_wal` torn-tail handling (ADR 0002).
@@ -21,6 +29,9 @@ implementation plan ends with a tag (v0.1 … v1.0).
   which simulates power loss and injects faults). `fileio.py` is removed.
 
 ### Fixed
+- The manifest publish now syncs the directory before the rename as well as after it.
+  Directory changes may persist in any order, so a crash could otherwise keep the new
+  manifest but lose a segment it lists.
 - Creating a WAL file now syncs the directory; before, power loss could drop the
   whole file, including synced records.
 - `.gitignore` had two patterns merged on one line, so build output

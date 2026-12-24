@@ -14,8 +14,10 @@ from pathlib import Path
 
 import pytest
 
+from atlas.engine import AtlasDB
 from atlas.storage import OsStorage
 from atlas.testing.crash_worker import expected_entry
+from atlas.testing.workload import model_after
 from atlas.wal import TailStatus, WalReadResult, read_wal, truncate_wal
 
 pytestmark = pytest.mark.crash
@@ -113,3 +115,56 @@ def test_harness_detects_a_buffered_writer(tmp_path):
         except AssertionError:
             caught += 1
     assert caught > 0, "harness failed to detect a writer that buffers in user space"
+
+
+# ---- the whole engine: WAL, flushes and compactions under SIGKILL
+
+
+def run_engine_and_kill(db_dir: Path, seed: int, start: int, rng: random.Random) -> int:
+    """Run the engine worker from op `start`, kill it, return the number of acked ops."""
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "atlas.testing.engine_worker", str(db_dir), str(seed), str(start), "nosync"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        ready = proc.stdout.readline()
+        if ready != b"READY\n":
+            proc.kill()
+            proc.wait()
+            pytest.fail(f"engine worker failed to start: {ready!r}\n{proc.stderr.read().decode()}")
+        time.sleep(rng.uniform(0.005, 0.060))
+        proc.kill()
+        output = proc.stdout.read()
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+        stderr = proc.stderr.read().decode()
+        proc.stderr.close()
+    assert proc.returncode == -signal.SIGKILL, f"worker exited (code {proc.returncode}):\n{stderr}"
+    acks = parse_acks(output)
+    return acks[-1] if acks else start
+
+
+def recovered_op_count(db_dir: Path, seed: int, acked: int) -> int:
+    """Reopen the store; it must hold exactly `acked` or `acked + 1` ops. Return which."""
+    with AtlasDB(db_dir) as db:
+        got = dict(db.scan())
+    if got == model_after(seed, acked):
+        return acked
+    if got == model_after(seed, acked + 1):
+        return acked + 1
+    pytest.fail(f"store matches neither {acked} nor {acked + 1} ops: acknowledged writes lost")
+
+
+@pytest.mark.parametrize("trial", range(max(3, TRIALS // 5)))
+def test_engine_kill_and_recover_cycles(tmp_path, trial):
+    rng = random.Random(trial)
+    applied = 0
+    for _ in range(6):
+        acked = run_engine_and_kill(tmp_path, trial, applied, rng)
+        applied = recovered_op_count(tmp_path, trial, acked)
+    assert applied > 0

@@ -1,0 +1,340 @@
+"""AtlasDB: the LSM storage engine.
+
+Write path:  validate -> seqno -> WAL append (+sync) -> memtable -> return (= ack)
+Read path:   memtable -> L0 newest-first -> L1..Ln (one file per level, by key range)
+Flush:       new WAL -> memtable to L0 segment (synced) -> publish manifest -> drop old WAL
+Recovery:    load manifest -> replay newer WALs -> flush them -> publish -> delete
+             obsolete files. Old WALs are never appended to again, so a torn tail
+             needs no repair: it is simply not replayed.
+
+Failure policy: any I/O error in a write path moves the store to FAILED. Reads keep
+working (everything in memory was acknowledged); writes raise DBFailedError until the
+store is closed and reopened, which recovers from the files on disk. A failed sync is
+never retried (ADR 0005, F4).
+"""
+from __future__ import annotations
+
+import heapq
+import os
+import re
+from bisect import bisect_left
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass
+from enum import Enum
+
+from atlas import manifest
+from atlas.api import CorruptionError, KVStore, StoreClosedError, validate_key, validate_value
+from atlas.codec import Kind, WalEntry
+from atlas.memtable import Memtable
+from atlas.options import Options
+from atlas.segment import SegmentMeta, SegmentReader, SegmentWriter, segment_name
+from atlas.storage import OsStorage, Storage
+from atlas.wal import TailStatus, WalWriter, read_wal
+
+_FILE_RE = re.compile(r"^(\d{6,})\.(wal|seg)$")
+
+
+def wal_name(number: int) -> str:
+    return f"{number:06d}.wal"
+
+
+class DBFailedError(RuntimeError):
+    """An earlier I/O error left the store unable to accept writes. Close and reopen it."""
+
+
+class State(Enum):
+    OPEN = "open"
+    FAILED = "failed"
+    CLOSED = "closed"
+
+
+@dataclass(frozen=True)
+class Version:
+    """An immutable view of the live segments. Level 0 is oldest-first."""
+
+    levels: tuple[tuple[SegmentReader, ...], ...]
+
+    def metas(self) -> tuple[tuple[SegmentMeta, ...], ...]:
+        return tuple(tuple(r.meta for r in level) for level in self.levels)
+
+    def files(self) -> list[SegmentReader]:
+        return [r for level in self.levels for r in level]
+
+
+def merge_entries(sources: list[Iterator[WalEntry]]) -> Iterator[WalEntry]:
+    """K-way merge in (key asc, seqno desc) order."""
+    return heapq.merge(*sources, key=lambda e: (e.key, -e.seqno))
+
+
+class AtlasDB(KVStore):
+    def __init__(self, where: str | os.PathLike[str] | Storage, options: Options | None = None) -> None:
+        self.options = options or Options()
+        self._storage = where if isinstance(where, Storage) else OsStorage(where, create=True)
+        self.metrics: Counter[str] = Counter()
+        self._state = State.CLOSED
+        self._failure: BaseException | None = None
+        self._storage.lock()
+        try:
+            self._recover()
+        except BaseException:
+            self._storage.unlock()
+            raise
+        self._state = State.OPEN
+
+    # ------------------------------------------------------------------ recovery
+
+    def _recover(self) -> None:
+        st = self._storage
+        state = manifest.load(st) or manifest.ManifestState()
+        levels = list(state.levels) + [()] * (self.options.max_levels - len(state.levels))
+        self._version = Version(
+            tuple(tuple(SegmentReader(st, m.number, self.metrics) for m in level) for level in levels)
+        )
+        on_disk = [(int(m[1]), m[2], name) for name in st.list() if (m := _FILE_RE.match(name))]
+        # Files created after the last manifest publish may already use numbers above
+        # next_file; never hand those numbers out again.
+        self._next_file = max([state.next_file] + [n + 1 for n, _, _ in on_disk])
+        self._last_seqno = state.last_seqno
+
+        memtable = Memtable()
+        wals = sorted(n for n, kind, _ in on_disk if kind == "wal" and n >= state.log_number)
+        stopped = False
+        for n in wals:
+            result = read_wal(st, wal_name(n))
+            if result.status is TailStatus.CORRUPT:
+                raise CorruptionError(
+                    f"{wal_name(n)}: damaged record at offset {result.valid_bytes}; "
+                    "refusing to open (acknowledged data may be in or after it)"
+                )
+            for entry in result.entries:
+                if stopped:
+                    # Never replayed, but its seqno must still never be reused.
+                    self._last_seqno = max(self._last_seqno, entry.seqno)
+                    continue
+                if entry.seqno <= self._last_seqno:
+                    raise CorruptionError(f"{wal_name(n)}: seqno {entry.seqno} out of order")
+                memtable.add(entry)
+                self._last_seqno = entry.seqno
+            if result.status is TailStatus.TORN:
+                stopped = True  # keep the log a prefix: nothing after a torn record
+
+        new_log = self._alloc_file()
+        new_l0 = self._version.levels[0]
+        if len(memtable):
+            new_l0 = new_l0 + (self._write_segment(memtable.entries()),)
+        self._publish(Version((new_l0,) + self._version.levels[1:]), new_log)
+        self._delete_obsolete()
+        self._wal = WalWriter(st, wal_name(self._log_number), sync_every_write=self.options.sync_every_write)
+        self._memtable = Memtable()
+
+    def _delete_obsolete(self) -> None:
+        live = {r.number for r in self._version.files()}
+        for name in self._storage.list():
+            m = _FILE_RE.match(name)
+            obsolete = name == manifest.MANIFEST_TMP or (
+                m is not None
+                and (
+                    (m[2] == "seg" and int(m[1]) not in live)
+                    or (m[2] == "wal" and int(m[1]) < self._log_number)
+                )
+            )
+            if obsolete:
+                self._storage.remove(name)  # open readers keep working (unlink semantics)
+                self.metrics["files_deleted"] += 1
+
+    # ------------------------------------------------------------------ helpers
+
+    def _alloc_file(self) -> int:
+        n = self._next_file
+        self._next_file += 1
+        return n
+
+    def _publish(self, version: Version, log_number: int) -> None:
+        """Commit point: make `version` the live set. Memory is updated only on success."""
+        manifest.publish(
+            self._storage,
+            manifest.ManifestState(self._next_file, self._last_seqno, log_number, version.metas()),
+        )
+        self._version, self._log_number = version, log_number
+
+    def _write_segment(self, entries: Iterator[WalEntry]) -> SegmentReader:
+        number = self._alloc_file()
+        writer = SegmentWriter(
+            self._storage, number,
+            block_bytes=self.options.block_bytes,
+            bloom_bits_per_key=self.options.bloom_bits_per_key,
+        )
+        try:
+            for entry in entries:
+                writer.add(entry)
+            meta = writer.finish()
+        except BaseException:
+            writer.abandon()
+            raise
+        self.metrics["bytes_flushed"] += meta.size
+        return SegmentReader(self._storage, number, self.metrics)
+
+    def _check_open(self) -> None:
+        if self._state is State.CLOSED:
+            raise StoreClosedError("store is closed")
+
+    def _check_writable(self) -> None:
+        self._check_open()
+        if self._state is State.FAILED:
+            raise DBFailedError("store failed after an I/O error; close and reopen it") from self._failure
+
+    def _fail(self, exc: BaseException) -> None:
+        self._state = State.FAILED
+        self._failure = exc
+
+    # ------------------------------------------------------------------ writes
+
+    def put(self, key: bytes, value: bytes) -> None:
+        self._write(Kind.PUT, validate_key(key), validate_value(value))
+
+    def delete(self, key: bytes) -> None:
+        self._write(Kind.DELETE, validate_key(key), b"")
+
+    def _write(self, kind: Kind, key: bytes, value: bytes) -> None:
+        self._check_writable()
+        if self._memtable.approximate_bytes >= self.options.memtable_bytes:
+            self.flush()  # before the write, so a flush failure never hides an ack
+        entry = WalEntry(self._last_seqno + 1, kind, key, value)
+        try:
+            self._wal.append(entry)
+        except BaseException as exc:
+            self._fail(exc)
+            raise
+        self._memtable.add(entry)
+        self._last_seqno = entry.seqno
+        self.metrics["user_bytes"] += len(key) + len(value)
+
+    def flush(self) -> None:
+        """Write the memtable to a new L0 segment and start a fresh WAL."""
+        self._check_writable()
+        if not len(self._memtable):
+            return
+        try:
+            self._flush()
+            self._maybe_compact()
+        except BaseException as exc:
+            self._fail(exc)
+            raise
+
+    def _flush(self) -> None:
+        new_log = self._alloc_file()
+        new_wal = WalWriter(self._storage, wal_name(new_log), sync_every_write=self.options.sync_every_write)
+        try:
+            segment = self._write_segment(self._memtable.entries())
+            levels = self._version.levels
+            old_wal, old_log = self._wal, self._log_number
+            self._publish(Version(((*levels[0], segment),) + levels[1:]), new_log)
+        except BaseException:
+            new_wal.close()
+            raise
+        self._wal = new_wal
+        self._memtable = Memtable()
+        old_wal.close()
+        self._storage.remove(wal_name(old_log))
+        self.metrics["flushes"] += 1
+
+    def _maybe_compact(self) -> None:
+        """Hook for compaction (see atlas.compaction)."""
+
+    # ------------------------------------------------------------------ reads
+
+    def _get_entry(self, key: bytes, snapshot: int) -> WalEntry | None:
+        entry = self._memtable.get(key, snapshot)
+        if entry is not None:
+            return entry
+        use_bloom = self.options.bloom_bits_per_key > 0
+        levels = self._version.levels
+        for reader in reversed(levels[0]):  # L0 files may overlap: newest first
+            entry = reader.get(key, snapshot, use_bloom=use_bloom)
+            if entry is not None:
+                return entry
+        for level in levels[1:]:  # L1+: files are disjoint and sorted
+            i = bisect_left([r.meta.largest for r in level], key)
+            if i < len(level):
+                entry = level[i].get(key, snapshot, use_bloom=use_bloom)
+                if entry is not None:
+                    return entry
+        return None
+
+    def _get(self, key: bytes, snapshot: int) -> bytes | None:
+        self.metrics["gets"] += 1
+        entry = self._get_entry(key, snapshot)
+        return None if entry is None or entry.kind is Kind.DELETE else entry.value
+
+    def get(self, key: bytes) -> bytes | None:
+        self._check_open()
+        return self._get(validate_key(key), self._last_seqno)
+
+    def _scan(
+        self, start: bytes | None, end: bytes | None, snapshot: int
+    ) -> Iterator[tuple[bytes, bytes]]:
+        # Capture the sources now: the scan is point-in-time (ADR 0001).
+        sources = [self._memtable.entries(start)] + [
+            r.entries(start) for r in self._version.files() if end is None or r.meta.smallest < end
+        ]
+        return self._visible(merge_entries(sources), end, snapshot)
+
+    @staticmethod
+    def _visible(
+        merged: Iterator[WalEntry], end: bytes | None, snapshot: int
+    ) -> Iterator[tuple[bytes, bytes]]:
+        current: bytes | None = None
+        for entry in merged:
+            if end is not None and entry.key >= end:
+                return
+            if entry.key == current or entry.seqno > snapshot:
+                continue  # an older version of a key already decided, or too new
+            current = entry.key
+            if entry.kind is Kind.PUT:
+                yield entry.key, entry.value
+
+    def scan(
+        self, start: bytes | None = None, end: bytes | None = None
+    ) -> Iterator[tuple[bytes, bytes]]:
+        self._check_open()
+        if start is not None:
+            validate_key(start)
+        if end is not None:
+            validate_key(end)
+        if start is not None and end is not None and start >= end:
+            return iter(())
+        return self._scan(start, end, self._last_seqno)
+
+    # ------------------------------------------------------------------ lifecycle
+
+    def close(self) -> None:
+        if self._state is State.CLOSED:
+            return
+        self._state = State.CLOSED
+        try:
+            self._wal.close()
+        finally:
+            self._storage.unlock()
+
+    @property
+    def state(self) -> State:
+        return self._state
+
+    @property
+    def last_seqno(self) -> int:
+        return self._last_seqno
+
+    def stats(self) -> dict:
+        levels = self._version.levels
+        user = self.metrics["user_bytes"]
+        written = self.metrics["bytes_flushed"] + self.metrics["compaction_bytes_written"]
+        return {
+            "files_per_level": [len(level) for level in levels],
+            "bytes_per_level": [sum(r.size for r in level) for level in levels],
+            "write_amplification": written / user if user else 0.0,
+            **dict(self.metrics),
+        }
+
+
+__all__ = ["AtlasDB", "DBFailedError", "State", "Version"]
