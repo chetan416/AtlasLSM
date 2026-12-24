@@ -130,10 +130,9 @@ compacted away.
 ## Testing
 
 **Fault injection.** Replacing the real file operations with versions that fail on
-purpose (a failed write, a short write, a failed sync) to test error handling. Atlas's
-plan makes a `storage` module the only code that touches the filesystem, so it is the one
-seam where faults are injected. (Not built yet: today `wal.py` replaces `os.write`
-directly.)
+purpose (a failed write, a short write, a failed sync) to test error handling. In Atlas,
+`atlas.storage` is the only code that touches the filesystem, so it is the one seam where
+faults are injected: `SimStorage` can fail any call and simulate power loss.
 
 **Crash harness.** A test that runs a workload in a child process, kills it with
 `SIGKILL` at a random moment, then checks the files left on disk (ADR 0003).

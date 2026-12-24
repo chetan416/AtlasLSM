@@ -36,6 +36,14 @@ from atlas.wal import TailStatus, WalWriter, read_wal
 _FILE_RE = re.compile(r"^(\d{6,})\.(wal|seg)$")
 
 
+# Every counter stats() reports, present even before it first changes.
+_COUNTERS = (
+    "user_bytes", "gets", "flushes", "bytes_flushed", "compactions", "compaction_bytes_read",
+    "compaction_bytes_written", "files_deleted", "files_consulted", "bloom_checks",
+    "bloom_negatives", "bloom_false_positives", "blocks_read", "bytes_read",
+)
+
+
 def wal_name(number: int) -> str:
     return f"{number:06d}.wal"
 
@@ -509,12 +517,13 @@ class AtlasDB(KVStore):
         levels = self._version.levels
         user = self.metrics["user_bytes"]
         written = self.metrics["bytes_flushed"] + self.metrics["compaction_bytes_written"]
+        counters = dict.fromkeys(_COUNTERS, 0) | dict(self.metrics)
         return {
             "files_per_level": [len(level) for level in levels],
             "live_snapshots": sum(self._snapshots.values()),
             "bytes_per_level": [sum(r.size for r in level) for level in levels],
             "write_amplification": written / user if user else 0.0,
-            **dict(self.metrics),
+            **counters,
         }
 
 
