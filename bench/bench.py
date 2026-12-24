@@ -18,7 +18,7 @@ import tempfile
 import time
 from dataclasses import replace
 
-from atlas import AtlasDB, Options
+from atlas import AtlasDB, Options, WriteBatch
 
 # Sizes are scaled down so 100k keys (about 12 MB) spread over several levels.
 BASELINE = Options(
@@ -33,7 +33,10 @@ CONFIGS = {
     "level ratio 4": replace(BASELINE, level_size_ratio=4),
     "no compaction": replace(BASELINE, compaction=False),
     "sync every write": replace(BASELINE, sync_every_write=True),
+    "sync, batches of 10": replace(BASELINE, sync_every_write=True),
+    "sync, batches of 100": replace(BASELINE, sync_every_write=True),
 }
+BATCH_SIZE = {"sync, batches of 10": 10, "sync, batches of 100": 100}
 VALUE = 100
 
 
@@ -52,23 +55,35 @@ def timed(fn, items) -> list[float]:
     return out
 
 
-def summarize(lat: list[float]) -> dict:
+def summarize(lat: list[float], ops: int | None = None) -> dict:
+    """Throughput in ops/s; latencies are per call (per batch when batching)."""
     lat = sorted(lat)
     return {
-        "ops_per_s": len(lat) / sum(lat) if lat else 0.0,
+        "ops_per_s": (ops if ops is not None else len(lat)) / sum(lat) if lat else 0.0,
         "p50_us": lat[len(lat) // 2] * 1e6,
         "p99_us": lat[int(len(lat) * 0.99)] * 1e6,
     }
 
 
-def run(name: str, opts: Options, n: int, seed: int) -> dict:
+def write_batch(db: AtlasDB, keys: list[int]) -> None:
+    batch = WriteBatch()
+    for i in keys:
+        batch.put(key(i), bytes([i % 256]) * VALUE)
+    db.write(batch)
+
+
+def run(name: str, opts: Options, n: int, seed: int, batch: int = 1) -> dict:
     d = tempfile.mkdtemp(prefix="atlas-bench-")
     try:
         rng = random.Random(seed)
         db = AtlasDB(d, opts)
         order = [2 * i for i in range(n)]
         rng.shuffle(order)
-        writes = timed(lambda i: db.put(key(i), bytes([i % 256]) * VALUE), order)
+        if batch > 1:
+            chunks = [order[j : j + batch] for j in range(0, len(order), batch)]
+            write = summarize(timed(lambda c: write_batch(db, c), chunks), ops=len(order))
+        else:
+            write = summarize(timed(lambda i: db.put(key(i), bytes([i % 256]) * VALUE), order))
         write_stats = db.stats()
         probes = [2 * rng.randrange(n) for _ in range(min(n, 5000))]
         db.metrics.clear()
@@ -86,7 +101,7 @@ def run(name: str, opts: Options, n: int, seed: int) -> dict:
         result = {
             "config": name,
             "n": n,
-            "write": summarize(writes),
+            "write": write,
             "get_hit": summarize(hits),
             "get_miss": summarize(misses),
             "hit_files": hit_files,
@@ -123,7 +138,7 @@ def environment() -> list[str]:
 def report(results: list[dict], seed: int) -> str:
     lines = ["## Environment", "", *environment(), f"- Seed: {seed}", "", "## Results", ""]
     lines += [
-        "| config | n | write ops/s | write p99 us | get hit ops/s | get miss ops/s "
+        "| config | n | write ops/s | write p99 us (per call) | get hit ops/s | get miss ops/s "
         "| files/get hit | blocks/get hit | files/get miss | blocks/get miss | scan keys/s "
         "| files per level | write amp | space amp |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|",
@@ -148,9 +163,9 @@ def main() -> None:
     args = ap.parse_args()
     results = []
     for name, opts in CONFIGS.items():
-        n = args.sync_n if opts.sync_every_write else args.n
+        n = min(args.n, args.sync_n * BATCH_SIZE.get(name, 1)) if opts.sync_every_write else args.n
         print(f"running {name} (n={n})...", file=sys.stderr)
-        results.append(run(name, opts, n, args.seed))
+        results.append(run(name, opts, n, args.seed, BATCH_SIZE.get(name, 1)))
     text = report(results, args.seed)
     print(text)
     if args.out:

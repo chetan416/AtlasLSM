@@ -17,7 +17,7 @@ power cut at every single storage call and real `SIGKILL` crash cycles.
 ## Usage
 
 ```python
-from atlas import AtlasDB, Options
+from atlas import AtlasDB, Options, WriteBatch
 
 with AtlasDB("/tmp/mydb") as db:
     db.put(b"user:1", b"alice")
@@ -31,6 +31,10 @@ with AtlasDB("/tmp/mydb") as db:
         db.put(b"user:1", b"carol")
         snap.get(b"user:1")                # still b"alice"
 
+    # Group commit: many ops, one WAL sync. Durable together once write() returns;
+    # not atomic: a crash *during* write() may keep a prefix of the batch.
+    db.write(WriteBatch().put(b"a", b"1").put(b"b", b"2").delete(b"user:1"))
+
     db.stats()                             # files per level, write amplification, ...
 ```
 
@@ -43,6 +47,7 @@ ordered byte by byte. `scan(start, end)` is half-open and point-in-time.
 |---|---|---|
 | Process crash (`SIGKILL`, OOM kill, exception) | No acknowledged write is lost, under every sync setting | Real `SIGKILL` harness for the WAL and the whole engine (`tests/test_crash.py`) |
 | Power loss, `sync_every_write=True` (default) | No acknowledged write is lost | Simulated power cut at every storage call, with unsynced data and directory changes surviving in any combination (`tests/test_engine.py`, `tests/test_compaction.py`) |
+| Crash during `db.write(batch)` | All earlier acknowledged ops are present, plus a prefix (possibly empty) of the batch in flight | `test_crash_at_every_storage_call_keeps_acked_batches_and_a_prefix_of_the_next` |
 | Power loss, `sync_every_write=False` | Recent writes may be lost, but what survives is a prefix of the writes, with no gaps | `test_power_loss_without_sync_keeps_a_prefix_with_no_gaps` |
 | Storage corruption | Detected by CRC-32 checksums and reported as `CorruptionError`, never returned as data | Every-byte damage tests for WAL records and segments |
 | I/O error (failed write or sync) | Never acknowledged. The store moves to a failed state; reads keep working, and reopening recovers. A failed sync is never retried. | Fault-injection tests |
@@ -122,7 +127,7 @@ python examples/crash_demo.py      # SIGKILL a writer 5 times, reopen, verify; c
 Results and what they mean: [docs/benchmarks.md](docs/benchmarks.md). For example:
 - Bloom filters make lookups of absent keys about 11× faster.
 - Without compaction, an absent-key lookup checks 56 files instead of 1.6.
-- Syncing every write costs about 60× in write throughput.
+- Syncing every write costs about 70× in write throughput. Batches of 100 (`WriteBatch`) win back 43× of it with the same guarantee.
 
 ## Documentation
 
@@ -135,7 +140,7 @@ Results and what they mean: [docs/benchmarks.md](docs/benchmarks.md). For exampl
 
 - **Compaction runs synchronously inside `put()`.** Background compaction (Phase 8) was deliberately not built: a correct single-threaded engine was the priority.
 - **No block cache.** Reads rely on the OS page cache.
-- **No group commit.** With syncing on, every write pays for its own flush to disk.
+- **Group commit is explicit.** One sync per `WriteBatch`. Single `put` calls still sync one by one, because there are no concurrent writers to batch automatically.
 - **No format migrations.** The WAL, segment and manifest formats are each at version 1, and any other version is rejected.
 
 ## License
