@@ -6,7 +6,16 @@ implementation plan ends with a tag (v0.1 … v1.0).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-24
+
 ### Added
+- Benchmark harness (`bench/bench.py`) that changes one policy per run, with an
+  annotated report in `docs/benchmarks.md`.
+- Crash demo (`examples/crash_demo.py`): kills a writer with SIGKILL five times,
+  verifies recovery, and prints a compaction trace.
+- `docs/failure-report.md`: the bugs the tests found, and the tests that now guard them.
+- Final README: usage, guarantees, architecture, and how to run everything.
+- `stats()` reports every counter, including those still at zero.
 - `AtlasDB`, the storage engine: memtable, WAL, flush to immutable segments, manifest,
   and recovery on open. It passes the shared contract tests.
 - Segment format with data blocks, a sparse index, a Bloom filter per segment, a meta

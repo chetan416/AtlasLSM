@@ -260,3 +260,11 @@ def test_power_loss_without_sync_keeps_a_prefix_with_no_gaps(seed):
         got = contents(recovered)
     prefixes = [model_after(seed, j) for j in range(n_ops + 1)]
     assert got in prefixes, "recovered state is not the result of any prefix of the ops"
+
+
+def test_stats_always_reports_every_counter():
+    with AtlasDB(SimStorage()) as db:
+        stats = db.stats()
+    for name in ("flushes", "compactions", "write_amplification", "files_per_level", "bloom_negatives"):
+        assert name in stats
+    assert stats["compactions"] == 0
