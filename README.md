@@ -1,5 +1,10 @@
 # Atlas LSM
 
+[![CI](https://github.com/chetan416/AtlasLSM/actions/workflows/ci.yml/badge.svg)](https://github.com/chetan416/AtlasLSM/actions/workflows/ci.yml)
+[![Crash soak](https://github.com/chetan416/AtlasLSM/actions/workflows/crash-soak.yml/badge.svg)](https://github.com/chetan416/AtlasLSM/actions/workflows/crash-soak.yml)
+![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
+
 Atlas is an embedded, ordered key-value store built on a log-structured merge tree (LSM
 tree), written in Python with only the standard library. Its central promise:
 
