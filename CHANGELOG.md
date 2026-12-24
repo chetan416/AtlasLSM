@@ -11,6 +11,11 @@ implementation plan ends with a tag (v0.1 … v1.0).
   and recovery on open. It passes the shared contract tests.
 - Segment format with data blocks, a sparse index, a Bloom filter per segment, a meta
   block and a checksummed footer.
+- Leveled compaction: L0 compacts into L1 at `l0_compaction_trigger` files, and each
+  level n >= 1 compacts into n+1 when it exceeds `level_base_bytes * level_size_ratio^(n-1)`.
+  Tombstones are dropped once nothing older can exist below them. `compact_all()` pushes
+  everything to the last level. `check_invariants()` verifies level ordering, and
+  `stats()` reports write amplification.
 - WAL format version header (`ATLW`, version 1).
 - `Options` for durability, memtable, segment and compaction settings.
 - Engine tests: 10k-op oracle runs with reopens, a simulated crash at every storage call,
