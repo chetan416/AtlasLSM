@@ -6,7 +6,17 @@ import pytest
 
 from atlas.codec import Kind, WalEntry
 from atlas.storage import SimStorage
-from atlas.wal import TailStatus, WalWriter, WalWriterError, read_wal, truncate_wal
+from atlas.wal import (
+    WAL_HEADER,
+    TailStatus,
+    UnsupportedFormatError,
+    WalWriter,
+    WalWriterError,
+    read_wal,
+    truncate_wal,
+)
+
+H = len(WAL_HEADER)
 
 ENTRIES = [
     WalEntry(1, Kind.PUT, b"a", b"1"),
@@ -52,7 +62,24 @@ def test_roundtrip():
 def test_empty_log_is_clean():
     s, _ = write_log([])
     result = read_wal(s, "w.log")
+    assert (result.entries, result.status, result.valid_bytes) == ([], TailStatus.CLEAN, H)
+
+
+def test_zero_byte_file_is_an_empty_clean_log():
+    result = read_wal(storage_with(b""), "w.log")
     assert (result.entries, result.status, result.valid_bytes) == ([], TailStatus.CLEAN, 0)
+
+
+def test_wrong_magic_is_corrupt():
+    _, data = write_log(ENTRIES)
+    result = read_wal(storage_with(b"XXXX" + data[4:]), "w.log")
+    assert result.status is TailStatus.CORRUPT and result.entries == []
+
+
+def test_unknown_format_version_is_rejected():
+    _, data = write_log(ENTRIES)
+    with pytest.raises(UnsupportedFormatError):
+        read_wal(storage_with(data[:4] + (2).to_bytes(2, "little") + data[6:]), "w.log")
 
 
 def test_truncation_at_every_byte():
@@ -62,7 +89,11 @@ def test_truncation_at_every_byte():
         result = read_wal(storage_with(data[:cut]), "w.log")
         complete = sum(1 for end in ends if end <= cut)
         assert result.entries == ENTRIES[:complete], f"cut={cut}"
-        assert result.valid_bytes == (ends[complete - 1] if complete else 0), f"cut={cut}"
+        if cut < H:  # torn header: nothing valid yet
+            expected_valid = 0
+        else:
+            expected_valid = ends[complete - 1] if complete else H
+        assert result.valid_bytes == expected_valid, f"cut={cut}"
         expected = TailStatus.CLEAN if cut == result.valid_bytes else TailStatus.TORN
         assert result.status is expected, f"cut={cut}"
 
@@ -71,12 +102,16 @@ def test_every_single_bit_flip_yields_only_a_clean_prefix():
     _, data = write_log(ENTRIES)
     ends = record_ends(ENTRIES)
     for pos in range(len(data)):
-        damaged_record = next(i for i, end in enumerate(ends) if pos < end)
+        damaged_record = 0 if pos < H else next(i for i, end in enumerate(ends) if pos < end)
         for bit in range(8):
             buf = bytearray(data)
             buf[pos] ^= 1 << bit
-            result = read_wal(storage_with(bytes(buf)), "w.log")
             where = f"pos={pos} bit={bit}"
+            if 4 <= pos < 6:  # the version field
+                with pytest.raises(UnsupportedFormatError):
+                    read_wal(storage_with(bytes(buf)), "w.log")
+                continue
+            result = read_wal(storage_with(bytes(buf)), "w.log")
             # Never a modified entry, never anything after the damage.
             assert result.entries == ENTRIES[:damaged_record], where
             # A flipped length can look like a torn tail (ADR 0002 known limitation);
@@ -100,7 +135,7 @@ def test_truncate_then_append_repairs_a_torn_tail():
 # ---- sync policy is observable
 
 
-@pytest.mark.parametrize("sync_every_write, expected_syncs", [(True, 4), (False, 0)])
+@pytest.mark.parametrize("sync_every_write, expected_syncs", [(True, 5), (False, 0)])  # +1: the header
 def test_sync_called_exactly_when_policy_says(sync_every_write, expected_syncs):
     s, _ = write_log(ENTRIES, sync_every_write=sync_every_write)
     assert s.calls["sync"] == expected_syncs
