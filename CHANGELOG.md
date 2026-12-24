@@ -16,6 +16,10 @@ implementation plan ends with a tag (v0.1 … v1.0).
   Tombstones are dropped once nothing older can exist below them. `compact_all()` pushes
   everything to the last level. `check_invariants()` verifies level ordering, and
   `stats()` reports write amplification.
+- Snapshots: `db.snapshot()` returns a read view (`get`, `scan`) fixed at one seqno.
+  Compaction keeps the versions live snapshots can see; `release()` (or `with`, or
+  garbage collection) frees them. `compact_all()` also rewrites the last level so
+  versions held only for released snapshots are dropped.
 - WAL format version header (`ATLW`, version 1).
 - `Options` for durability, memtable, segment and compaction settings.
 - Engine tests: 10k-op oracle runs with reopens, a simulated crash at every storage call,

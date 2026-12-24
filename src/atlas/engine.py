@@ -17,6 +17,7 @@ from __future__ import annotations
 import heapq
 import os
 import re
+import weakref
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterator
@@ -67,6 +68,47 @@ def merge_entries(sources: list[Iterator[WalEntry]]) -> Iterator[WalEntry]:
     return heapq.merge(*sources, key=lambda e: (e.key, -e.seqno))
 
 
+class Snapshot:
+    """A consistent read view at one point in time.
+
+    Reads through a snapshot ignore every later write, flush and compaction. Compaction
+    keeps the versions a live snapshot can see, so release snapshots when done (or use
+    `with db.snapshot() as snap:`); a forgotten snapshot is released when it is garbage
+    collected. A snapshot does not survive closing the store.
+    """
+
+    def __init__(self, db: AtlasDB, seqno: int) -> None:
+        self._db = db
+        self.seqno = seqno
+        self._release = weakref.finalize(self, db._release_snapshot, seqno)
+
+    def _check(self) -> None:
+        if not self._release.alive:
+            raise ValueError("snapshot has been released")
+        self._db._check_open()
+
+    def get(self, key: bytes) -> bytes | None:
+        self._check()
+        return self._db._get(validate_key(key), self.seqno)
+
+    def scan(self, start: bytes | None = None, end: bytes | None = None) -> Iterator[tuple[bytes, bytes]]:
+        self._check()
+        return self._db._checked_scan(start, end, self.seqno)
+
+    def release(self) -> None:
+        self._release()  # idempotent
+
+    @property
+    def released(self) -> bool:
+        return not self._release.alive
+
+    def __enter__(self) -> Snapshot:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
+
+
 class AtlasDB(KVStore):
     def __init__(self, where: str | os.PathLike[str] | Storage, options: Options | None = None) -> None:
         self.options = options or Options()
@@ -75,6 +117,7 @@ class AtlasDB(KVStore):
         self._state = State.CLOSED
         self._failure: BaseException | None = None
         self._compact_pointers: dict[int, bytes] = {}
+        self._snapshots: Counter[int] = Counter()  # seqno -> number of live snapshots
         self._storage.lock()
         try:
             self._recover()
@@ -248,7 +291,18 @@ class AtlasDB(KVStore):
 
     def _snapshot_seqnos(self) -> list[int]:
         """Seqnos of live snapshots, ascending. Compaction keeps what they can see."""
-        return []
+        return sorted(self._snapshots)
+
+    def snapshot(self) -> Snapshot:
+        """A read view of the store as it is now."""
+        self._check_open()
+        self._snapshots[self._last_seqno] += 1
+        return Snapshot(self, self._last_seqno)
+
+    def _release_snapshot(self, seqno: int) -> None:
+        self._snapshots[seqno] -= 1
+        if self._snapshots[seqno] <= 0:
+            del self._snapshots[seqno]
 
     def _maybe_compact(self) -> None:
         if not self.options.compaction:
@@ -281,6 +335,13 @@ class AtlasDB(KVStore):
                     lo, hi = compaction.key_range(level)
                     below = compaction.overlapping(self._version.levels[n + 1], lo, hi)
                     self._run_compaction(compaction.Compaction(n, tuple(level), below))
+            # Finally rewrite the last level onto itself, dropping versions that were only
+            # kept for snapshots released since it was written.
+            bottom = self._version.levels[-1]
+            if bottom:
+                self._run_compaction(
+                    compaction.Compaction(len(self._version.levels) - 2, (), tuple(bottom))
+                )
         except BaseException as exc:
             self._fail(exc)
             raise
@@ -316,7 +377,8 @@ class AtlasDB(KVStore):
             )
         )
         self._publish(Version(tuple(new_levels)), self._log_number)  # commit point
-        self._compact_pointers[c.level] = compaction.key_range(c.inputs)[1]
+        if c.inputs:
+            self._compact_pointers[c.level] = compaction.key_range(c.inputs)[1]
         for f in c.all_inputs():
             self._storage.remove(f.name)  # open iterators keep reading (unlink semantics)
         self.metrics["compactions"] += 1
@@ -379,13 +441,18 @@ class AtlasDB(KVStore):
         self, start: bytes | None = None, end: bytes | None = None
     ) -> Iterator[tuple[bytes, bytes]]:
         self._check_open()
+        return self._checked_scan(start, end, self._last_seqno)
+
+    def _checked_scan(
+        self, start: bytes | None, end: bytes | None, snapshot: int
+    ) -> Iterator[tuple[bytes, bytes]]:
         if start is not None:
             validate_key(start)
         if end is not None:
             validate_key(end)
         if start is not None and end is not None and start >= end:
             return iter(())
-        return self._scan(start, end, self._last_seqno)
+        return self._scan(start, end, snapshot)
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -393,6 +460,7 @@ class AtlasDB(KVStore):
         if self._state is State.CLOSED:
             return
         self._state = State.CLOSED
+        self._snapshots.clear()
         try:
             self._wal.close()
         finally:
@@ -443,10 +511,11 @@ class AtlasDB(KVStore):
         written = self.metrics["bytes_flushed"] + self.metrics["compaction_bytes_written"]
         return {
             "files_per_level": [len(level) for level in levels],
+            "live_snapshots": sum(self._snapshots.values()),
             "bytes_per_level": [sum(r.size for r in level) for level in levels],
             "write_amplification": written / user if user else 0.0,
             **dict(self.metrics),
         }
 
 
-__all__ = ["AtlasDB", "DBFailedError", "State", "Version"]
+__all__ = ["AtlasDB", "DBFailedError", "Snapshot", "State", "Version"]
